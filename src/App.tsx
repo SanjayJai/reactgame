@@ -32,6 +32,8 @@ type RoomRecord = {
   startedAt?: number;
   endedAt?: number;
   secretNumber: number | null;
+  maxSecretValue: number;
+  maxAttempts: number;
   currentTurnPlayerId: string | null;
   winnerId: string | null;
   winnerName: string | null;
@@ -49,7 +51,12 @@ type PlayerView = RoomPlayer & {
   remainingAttempts: number;
 };
 
-const MAX_ATTEMPTS = 7;
+const DEFAULT_MAX_ATTEMPTS = 7;
+const DEFAULT_MAX_SECRET_VALUE = 100;
+const MIN_SECRET_VALUE = 10;
+const MAX_SECRET_VALUE = 1000;
+const MIN_ATTEMPTS = 1;
+const MAX_ATTEMPTS = 50;
 const NAME_STORAGE_KEY = "guess-grid-name";
 const ROOM_STORAGE_KEY = "guess-grid-room";
 
@@ -62,9 +69,12 @@ export function App() {
   const [userId, setUserId] = useState<string | null>(auth?.currentUser?.uid ?? null);
   const [authLoading, setAuthLoading] = useState(isFirebaseConfigured);
   const [roomLoading, setRoomLoading] = useState(false);
-  const [busyAction, setBusyAction] = useState<"create" | "join" | "start" | "guess" | "leave" | null>(null);
+  const [busyAction, setBusyAction] = useState<"create" | "join" | "start" | "guess" | "leave" | "settings" | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [copied, setCopied] = useState(false);
+  const [maxSecretValueDraft, setMaxSecretValueDraft] = useState(DEFAULT_MAX_SECRET_VALUE);
+  const [maxAttemptsDraft, setMaxAttemptsDraft] = useState(DEFAULT_MAX_ATTEMPTS);
+  const [winnerPopup, setWinnerPopup] = useState<string | null>(null);
 
   useEffect(() => {
     if (!displayName.trim()) {
@@ -121,23 +131,51 @@ export function App() {
     setRoomLoading(true);
     const roomRef = ref(database, `rooms/${activeRoomCode}`);
 
-    const unsubscribe = onValue(roomRef, (snapshot) => {
-      setRoomLoading(false);
+const unsubscribe = onValue(roomRef, (snapshot) => {
+  setRoomLoading(false);
 
-      if (!snapshot.exists()) {
-        setRoom(null);
-        setActiveRoomCode("");
-        setErrorMessage("That room is no longer available.");
-        return;
-      }
+  if (!snapshot.exists()) {
+    setRoom(null);
+    setActiveRoomCode("");
+    setErrorMessage("Room was deleted.");
+    return;
+  }
 
-      setRoom({ code: activeRoomCode, ...(snapshot.val() as RoomRecord) });
-    });
+  const data = snapshot.val();
+
+  const roomData: RoomState = {
+    code: activeRoomCode,
+    ...(data as RoomRecord),
+    maxSecretValue: data.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE,
+    maxAttempts: data.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+    currentTurnPlayerId: data.currentTurnPlayerId ?? null,
+    secretNumber: data.secretNumber ?? null,
+    winnerId: data.winnerId ?? null,
+    winnerName: data.winnerName ?? null,
+  };
+
+  setRoom(roomData);
+});
 
     return () => {
       unsubscribe();
     };
   }, [activeRoomCode]);
+
+  useEffect(() => {
+    setMaxSecretValueDraft(room?.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE);
+    setMaxAttemptsDraft(room?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
+  }, [room?.maxSecretValue, room?.maxAttempts]);
+
+  useEffect(() => {
+    if (room?.status === "finished" && room.winnerName) {
+      setWinnerPopup(room.winnerName);
+      const timer = window.setTimeout(() => setWinnerPopup(null), 2600);
+      return () => window.clearTimeout(timer);
+    }
+
+    setWinnerPopup(null);
+  }, [room?.status, room?.winnerName]);
 
   const players = useMemo(() => {
     if (!room?.players) {
@@ -145,6 +183,7 @@ export function App() {
     }
 
     const order = normalizePlayerOrder(room.playerOrder);
+    const limit = room?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 
     return order
       .map((id) => {
@@ -157,7 +196,7 @@ export function App() {
         return {
           id,
           ...player,
-          remainingAttempts: Math.max(MAX_ATTEMPTS - player.attemptsUsed, 0),
+          remainingAttempts: Math.max(limit - player.attemptsUsed, 0),
         };
       })
       .filter((player): player is PlayerView => Boolean(player));
@@ -193,94 +232,25 @@ export function App() {
     room?.status === "waiting"
       ? "Invite players with the room code and let the host start once everyone is in."
       : room?.status === "playing"
-        ? "Take turns guessing the hidden number between 1 and 100. Each player gets seven attempts."
+        ? `Take turns guessing the hidden number between 1 and ${room?.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE}. Each player gets ${room?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS} attempts.`
         : room?.winnerName
           ? `The secret number was ${room.secretNumber}. Everyone else got locked out.`
           : `All attempts are gone. The secret number was ${room?.secretNumber ?? "hidden"}.`;
 
   const myLatestGuess = guesses.find((entry) => entry.playerId === userId);
+  const maxAttempts = room?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+  const secretRangeUpper = room?.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE;
 
-  async function createRoom() {
-    const cleanName = sanitizeName(displayName);
-
-    if (!cleanName) {
-      setErrorMessage("Choose a player name before creating a room.");
+  async function updateRoomSettings(nextSettings: Partial<Pick<RoomRecord, "maxSecretValue" | "maxAttempts">>) {
+    if (!database || !room || !userId) {
       return;
     }
 
-    if (!database || !userId) {
-      setErrorMessage("Firebase is not connected yet.");
-      return;
-    }
-
-    setBusyAction("create");
+    setBusyAction("settings");
     setErrorMessage("");
 
     try {
-      for (let attempt = 0; attempt < 6; attempt += 1) {
-        const roomCode = generateRoomCode();
-        const roomRef = ref(database, `rooms/${roomCode}`);
-        const snapshot = await get(roomRef);
-
-        if (snapshot.exists()) {
-          continue;
-        }
-
-        await set(roomRef, {
-          hostId: userId,
-          status: "waiting",
-          createdAt: Date.now(),
-          secretNumber: null,
-          currentTurnPlayerId: null,
-          winnerId: null,
-          winnerName: null,
-          playerOrder: [userId],
-          players: {
-            [userId]: {
-              name: cleanName,
-              attemptsUsed: 0,
-              joinedAt: Date.now(),
-            },
-          },
-          guesses: {},
-        } satisfies RoomRecord);
-
-        setActiveRoomCode(roomCode);
-        return;
-      }
-
-      throw new Error("Could not reserve a room code. Try again.");
-    } catch (error) {
-      setErrorMessage(getErrorMessage(error, "Unable to create a room right now."));
-    } finally {
-      setBusyAction(null);
-    }
-  }
-
-  async function joinRoom() {
-    const cleanName = sanitizeName(displayName);
-    const cleanCode = roomCodeInput.trim().toUpperCase();
-
-    if (!cleanName) {
-      setErrorMessage("Choose a player name before joining a room.");
-      return;
-    }
-
-    if (!cleanCode) {
-      setErrorMessage("Enter a room code to join a game.");
-      return;
-    }
-
-    if (!database || !userId) {
-      setErrorMessage("Firebase is not connected yet.");
-      return;
-    }
-
-    setBusyAction("join");
-    setErrorMessage("");
-
-    try {
-      const roomRef = ref(database, `rooms/${cleanCode}`);
+      const roomRef = ref(database, `rooms/${room.code}`);
       let rejectionReason = "";
 
       const result = await runTransaction(roomRef, (current) => {
@@ -291,39 +261,199 @@ export function App() {
           return undefined;
         }
 
-        if (roomData.status !== "waiting") {
-          rejectionReason = "This room is already in a live game.";
+        if (roomData.hostId !== userId) {
+          rejectionReason = "Only the host can update the settings.";
           return undefined;
         }
 
-        const order = normalizePlayerOrder(roomData.playerOrder);
-        const playersMap = { ...(roomData.players ?? {}) };
-        playersMap[userId] = {
-          name: cleanName,
-          attemptsUsed: playersMap[userId]?.attemptsUsed ?? 0,
-          joinedAt: playersMap[userId]?.joinedAt ?? Date.now(),
-        };
+        if (roomData.status !== "waiting") {
+          rejectionReason = "Settings are locked after the round starts.";
+          return undefined;
+        }
+
+        const mergedMaxSecretValue = nextSettings.maxSecretValue ?? roomData.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE;
+        const mergedMaxAttempts = nextSettings.maxAttempts ?? roomData.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 
         return {
           ...roomData,
-          playerOrder: order.includes(userId) ? order : [...order, userId],
-          players: playersMap,
+          ...nextSettings,
+          maxSecretValue: mergedMaxSecretValue,
+          maxAttempts: mergedMaxAttempts,
+          currentTurnPlayerId: roomData.currentTurnPlayerId ?? null,
+          winnerId: roomData.winnerId ?? null,
+          winnerName: roomData.winnerName ?? null,
         } satisfies RoomRecord;
       });
 
-      if (!result.committed) {
-        throw new Error(rejectionReason || "Could not join that room.");
+      if (!result.committed && rejectionReason) {
+        throw new Error(rejectionReason);
       }
-
-      setActiveRoomCode(cleanCode);
-      setRoomCodeInput(cleanCode);
     } catch (error) {
-      setErrorMessage(getErrorMessage(error, "Could not join that room."));
+      setErrorMessage(getErrorMessage(error, "Could not update room settings."));
     } finally {
       setBusyAction(null);
     }
   }
 
+  const commitSecretRange = (value?: number) => {
+    const safeValue = clampNumber(value ?? maxSecretValueDraft, MIN_SECRET_VALUE, MAX_SECRET_VALUE);
+    setMaxSecretValueDraft(safeValue);
+
+    if (room && safeValue !== room.maxSecretValue) {
+      void updateRoomSettings({ maxSecretValue: safeValue });
+    }
+  };
+
+  const commitMaxAttempts = (value?: number) => {
+    const safeValue = clampNumber(value ?? maxAttemptsDraft, MIN_ATTEMPTS, MAX_ATTEMPTS);
+    setMaxAttemptsDraft(safeValue);
+
+    if (room && safeValue !== room.maxAttempts) {
+      void updateRoomSettings({ maxAttempts: safeValue });
+    }
+  };
+
+async function createRoom() {
+  const cleanName = sanitizeName(displayName);
+
+  if (!cleanName) {
+    setErrorMessage("Choose a player name before creating a room.");
+    return;
+  }
+
+  if (!database) {
+    setErrorMessage("Firebase database not connected.");
+    return;
+  }
+
+  setBusyAction("create");
+  setErrorMessage("");
+
+  try {
+    const user = await ensureAnonymousUser();
+    const uid = user?.uid;
+
+    if (!uid) throw new Error("User not authenticated");
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const roomCode = generateRoomCode();
+      const roomRef = ref(database, `rooms/${roomCode}`);
+
+      const snapshot = await get(roomRef);
+      if (snapshot.exists()) continue;
+
+      const roomData: RoomRecord = {
+        hostId: uid,
+        status: "waiting",
+        createdAt: Date.now(),
+        maxSecretValue: DEFAULT_MAX_SECRET_VALUE,
+        maxAttempts: DEFAULT_MAX_ATTEMPTS,
+        secretNumber: null,
+        currentTurnPlayerId: null,
+        winnerId: null,
+        winnerName: null,
+        playerOrder: [uid],
+        players: {
+          [uid]: {
+            name: cleanName,
+            attemptsUsed: 0,
+            joinedAt: Date.now(),
+          },
+        },
+        guesses: {},
+      };
+
+      await set(roomRef, roomData);
+
+      setActiveRoomCode(roomCode);
+      setRoomCodeInput(roomCode);
+
+      return;
+    }
+
+    throw new Error("Could not generate room code.");
+  } catch (error) {
+    setErrorMessage(getErrorMessage(error, "Unable to create room."));
+  } finally {
+    setBusyAction(null);
+  }
+}
+
+async function joinRoom() {
+  const cleanName = sanitizeName(displayName);
+  const cleanCode = roomCodeInput.trim().toUpperCase();
+
+  if (!cleanName) {
+    setErrorMessage("Enter player name.");
+    return;
+  }
+
+  if (!cleanCode) {
+    setErrorMessage("Enter room code.");
+    return;
+  }
+
+  if (!database) {
+    setErrorMessage("Firebase not connected.");
+    return;
+  }
+
+  setBusyAction("join");
+  setErrorMessage("");
+
+  try {
+    const user = await ensureAnonymousUser();
+    const uid = user?.uid;
+
+    if (!uid) throw new Error("User not authenticated");
+
+    const roomRef = ref(database, `rooms/${cleanCode}`);
+    const snapshot = await get(roomRef);
+
+    if (!snapshot.exists()) {
+      throw new Error("Room not found.");
+    }
+
+    const roomData = snapshot.val();
+
+    if (roomData.status !== "waiting") {
+      throw new Error("Game already started.");
+    }
+
+    await runTransaction(roomRef, (current) => {
+      if (!current) return current;
+
+      const players = current.players || {};
+
+      players[uid] = {
+        name: cleanName,
+        attemptsUsed: 0,
+        joinedAt: Date.now(),
+      };
+
+      const order = normalizePlayerOrder(current.playerOrder);
+
+      if (!order.includes(uid)) {
+        order.push(uid);
+      }
+
+      return {
+        ...current,
+        players,
+        playerOrder: order,
+        maxSecretValue: current.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE,
+        maxAttempts: current.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+        currentTurnPlayerId: current.currentTurnPlayerId ?? null,
+      };
+    });
+
+    setActiveRoomCode(cleanCode);
+  } catch (error) {
+    setErrorMessage(getErrorMessage(error, "Could not join room."));
+  } finally {
+    setBusyAction(null);
+  }
+}
   async function startGame() {
     if (!database || !room || !userId) {
       return;
@@ -359,16 +489,19 @@ export function App() {
         const resetPlayers = Object.fromEntries(
           Object.entries(roomData.players ?? {}).map(([id, player]) => [id, { ...player, attemptsUsed: 0 }]),
         );
+        const maxSecretValue = roomData.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE;
 
         return {
           ...roomData,
+          maxSecretValue,
+          maxAttempts: roomData.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
           status: "playing",
-          secretNumber: randomSecretNumber(),
+          secretNumber: randomSecretNumber(maxSecretValue),
           currentTurnPlayerId: order[0] ?? null,
           winnerId: null,
           winnerName: null,
           startedAt: Date.now(),
-          endedAt: undefined,
+          endedAt: null,
           playerOrder: order,
           players: resetPlayers,
           guesses: {},
@@ -391,9 +524,10 @@ export function App() {
     }
 
     const guessValue = Number(guessInput);
+    const upperBound = room.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE;
 
-    if (!Number.isInteger(guessValue) || guessValue < 1 || guessValue > 100) {
-      setErrorMessage("Enter a whole number from 1 to 100.");
+    if (!Number.isInteger(guessValue) || guessValue < 1 || guessValue > upperBound) {
+      setErrorMessage(`Enter a whole number from 1 to ${upperBound}.`);
       return;
     }
 
@@ -424,7 +558,9 @@ export function App() {
           return undefined;
         }
 
-        if (player.attemptsUsed >= MAX_ATTEMPTS) {
+        const attemptsLimit = roomData.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+
+        if (player.attemptsUsed >= attemptsLimit) {
           rejectionReason = "You have no attempts remaining.";
           return undefined;
         }
@@ -443,6 +579,9 @@ export function App() {
         const guessId = `guess-${Date.now()}-${userId.slice(0, 6)}-${attemptNumber}`;
         const nextState: RoomRecord = {
           ...roomData,
+          maxSecretValue: roomData.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE,
+          maxAttempts: attemptsLimit,
+          currentTurnPlayerId: roomData.currentTurnPlayerId ?? null,
           playerOrder: order,
           players: playersMap,
           guesses: {
@@ -467,7 +606,7 @@ export function App() {
           return nextState;
         }
 
-        const nextPlayerId = getNextEligiblePlayer(order, playersMap, userId);
+        const nextPlayerId = getNextEligiblePlayer(order, playersMap, userId, attemptsLimit);
 
         if (!nextPlayerId) {
           nextState.status = "finished";
@@ -518,20 +657,21 @@ export function App() {
         delete playersMap[userId];
 
         const order = normalizePlayerOrder(roomData.playerOrder).filter((id) => id !== userId && playersMap[id]);
+        const attemptsLimit = roomData.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 
         if (order.length === 0) {
           return null;
         }
 
         const nextHostId = roomData.hostId === userId ? order[0] : roomData.hostId;
-        let nextTurnPlayerId = roomData.currentTurnPlayerId;
+        let nextTurnPlayerId = roomData.currentTurnPlayerId ?? null;
         let nextStatus = roomData.status;
         let winnerId = roomData.winnerId;
         let winnerName = roomData.winnerName;
         let endedAt = roomData.endedAt;
 
         if (roomData.currentTurnPlayerId === userId && roomData.status === "playing") {
-          nextTurnPlayerId = getNextEligiblePlayer(order, playersMap);
+          nextTurnPlayerId = getNextEligiblePlayer(order, playersMap, undefined, attemptsLimit);
 
           if (!nextTurnPlayerId) {
             nextStatus = "finished";
@@ -546,8 +686,10 @@ export function App() {
 
         return {
           ...roomData,
+          maxSecretValue: roomData.maxSecretValue ?? DEFAULT_MAX_SECRET_VALUE,
+          maxAttempts: attemptsLimit,
           hostId: nextHostId,
-          currentTurnPlayerId: nextTurnPlayerId,
+          currentTurnPlayerId: nextTurnPlayerId ?? null,
           status: nextStatus,
           winnerId,
           winnerName,
@@ -653,7 +795,7 @@ export function App() {
                             className="text-right"
                           >
                             <div className="text-xs uppercase tracking-[0.3em] text-slate-400">Secret range</div>
-                            <div className="mt-2 text-7xl font-semibold leading-none text-white/90">1-100</div>
+                            <div className="mt-2 text-7xl font-semibold leading-none text-white/90">1-{secretRangeUpper}</div>
                           </motion.div>
                         </div>
 
@@ -663,7 +805,7 @@ export function App() {
                             <span className="h-1 w-1 rounded-full bg-slate-500" />
                             <span>Status {room.status}</span>
                             <span className="h-1 w-1 rounded-full bg-slate-500" />
-                            <span>Attempts per player {MAX_ATTEMPTS}</span>
+                            <span>Attempts per player {maxAttempts}</span>
                           </div>
 
                           <div className="flex flex-wrap gap-3">
@@ -687,44 +829,119 @@ export function App() {
                       </motion.div>
 
                       {room.status === "waiting" ? (
-                        <section className="grid gap-6 lg:grid-cols-[1fr_0.9fr]">
-                          <div className="rounded-[1.75rem] border border-white/12 bg-black/20 p-6 backdrop-blur-xl sm:p-7">
-                            <SectionEyebrow label="Waiting room" />
-                            <h3 className="mt-3 text-2xl font-semibold text-white">Assemble your guess crew</h3>
-                            <p className="mt-3 max-w-xl text-slate-300">
-                              Share the room code, let everyone join anonymously, then have the host launch the round.
-                            </p>
+                        <>
+                          <section className="grid gap-6 lg:grid-cols-[1fr_0.9fr]">
+                            <div className="rounded-[1.75rem] border border-white/12 bg-black/20 p-6 backdrop-blur-xl sm:p-7">
+                              <SectionEyebrow label="Waiting room" />
+                              <h3 className="mt-3 text-2xl font-semibold text-white">Assemble your guess crew</h3>
+                              <p className="mt-3 max-w-xl text-slate-300">
+                                Share the room code, let everyone join anonymously, then have the host launch the round.
+                              </p>
 
-                            <div className="mt-8 grid gap-4 text-sm text-slate-300 sm:grid-cols-3">
-                              <StatItem label="Host" value={room.players[room.hostId]?.name ?? "Unknown"} />
-                              <StatItem label="Room code" value={room.code} />
-                              <StatItem label="Ready to start" value={players.length >= 2 ? "Yes" : "Need 2+"} />
+                              <div className="mt-8 grid gap-4 text-sm text-slate-300 sm:grid-cols-3">
+                                <StatItem label="Host" value={room.players[room.hostId]?.name ?? "Unknown"} />
+                                <StatItem label="Room code" value={room.code} />
+                                <StatItem label="Ready to start" value={players.length >= 2 ? "Yes" : "Need 2+"} />
+                              </div>
+
+                              <div className="mt-6 grid gap-4 sm:grid-cols-2">
+                                <div className="rounded-[1.2rem] border border-cyan-300/25 bg-gradient-to-br from-cyan-400/10 via-white/6 to-blue-500/10 p-4 shadow-lg shadow-cyan-500/10">
+                                  <div className="flex items-center justify-between gap-3">
+                                    <div>
+                                      <p className="text-xs uppercase tracking-[0.28em] text-slate-400">Secret range</p>
+                                      <p className="text-sm text-white">1 — {maxSecretValueDraft}</p>
+                                    </div>
+                                    <input
+                                      type="number"
+                                      min={MIN_SECRET_VALUE}
+                                      max={MAX_SECRET_VALUE}
+                                      value={maxSecretValueDraft}
+                                      onChange={(event) => setMaxSecretValueDraft(clampNumber(event.target.valueAsNumber, MIN_SECRET_VALUE, MAX_SECRET_VALUE))}
+                                      onBlur={() => commitSecretRange()}
+                                      onKeyDown={(event) => {
+                                        if (event.key === "Enter") {
+                                          event.preventDefault();
+                                          commitSecretRange();
+                                        }
+                                      }}
+                                      disabled={!isHost || room.status !== "waiting" || busyAction === "settings"}
+                                      className="h-11 w-24 rounded-lg border border-white/15 bg-black/30 px-3 text-right text-white outline-none transition focus:border-cyan-300/60 disabled:cursor-not-allowed disabled:opacity-60"
+                                    />
+                                  </div>
+                                  <p className="mt-2 text-xs text-slate-400">
+                                    {isHost ? "Host can widen the secret range before launching the round." : `Host set the upper bound to ${secretRangeUpper}.`}
+                                  </p>
+                                </div>
+
+                                <div className="rounded-[1.2rem] border border-white/10 bg-gradient-to-br from-fuchsia-400/10 via-white/6 to-amber-400/10 p-4 shadow-lg shadow-fuchsia-500/10">
+                                  <div className="flex items-center justify-between gap-3">
+                                    <div>
+                                      <p className="text-xs uppercase tracking-[0.28em] text-slate-400">Attempts each</p>
+                                      <p className="text-sm text-white">{maxAttemptsDraft} tries</p>
+                                    </div>
+                                    <input
+                                      type="number"
+                                      min={MIN_ATTEMPTS}
+                                      max={MAX_ATTEMPTS}
+                                      value={maxAttemptsDraft}
+                                      onChange={(event) => setMaxAttemptsDraft(clampNumber(event.target.valueAsNumber, MIN_ATTEMPTS, MAX_ATTEMPTS))}
+                                      onBlur={() => commitMaxAttempts()}
+                                      onKeyDown={(event) => {
+                                        if (event.key === "Enter") {
+                                          event.preventDefault();
+                                          commitMaxAttempts();
+                                        }
+                                      }}
+                                      disabled={!isHost || room.status !== "waiting" || busyAction === "settings"}
+                                      className="h-11 w-24 rounded-lg border border-white/15 bg-black/30 px-3 text-right text-white outline-none transition focus:border-cyan-300/60 disabled:cursor-not-allowed disabled:opacity-60"
+                                    />
+                                  </div>
+                                  <p className="mt-2 text-xs text-slate-400">
+                                    {isHost ? "Increase attempts for a longer round before starting." : `${maxAttemptsDraft} attempts available this round.`}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="mt-8 flex flex-wrap gap-3">
+                                <button
+                                  type="button"
+                                  onClick={startGame}
+                                  disabled={!canStartGame || busyAction === "start"}
+                                  className="rounded-full bg-cyan-300 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:bg-cyan-200 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
+                                >
+                                  {busyAction === "start" ? "Starting..." : isHost ? "Start game" : "Waiting for host"}
+                                </button>
+                                {!canStartGame && isHost ? (
+                                  <p className="self-center text-sm text-slate-400">At least two players must join before the game starts.</p>
+                                ) : null}
+                              </div>
                             </div>
 
-                            <div className="mt-8 flex flex-wrap gap-3">
-                              <button
-                                type="button"
-                                onClick={startGame}
-                                disabled={!canStartGame || busyAction === "start"}
-                                className="rounded-full bg-cyan-300 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:bg-cyan-200 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
-                              >
-                                {busyAction === "start" ? "Starting..." : isHost ? "Start game" : "Waiting for host"}
-                              </button>
-                              {!canStartGame && isHost ? (
-                                <p className="self-center text-sm text-slate-400">At least two players must join before the game starts.</p>
-                              ) : null}
+                            <div className="rounded-[1.75rem] border border-white/12 bg-white/5 p-6 backdrop-blur-xl sm:p-7">
+                              <SectionEyebrow label="Lobby rules" />
+                              <div className="mt-4 space-y-4 text-sm leading-7 text-slate-300">
+                                <p>1. Firebase generates a number from 1 to {secretRangeUpper} once the host starts.</p>
+                                <p>2. Turn order follows the lobby list and loops until everyone is out of attempts ({maxAttempts} each).</p>
+                                <p>3. Guess feedback appears in real time for every player in the room.</p>
+                              </div>
                             </div>
-                          </div>
+                          </section>
 
-                          <div className="rounded-[1.75rem] border border-white/12 bg-white/5 p-6 backdrop-blur-xl sm:p-7">
-                            <SectionEyebrow label="Lobby rules" />
-                            <div className="mt-4 space-y-4 text-sm leading-7 text-slate-300">
-                              <p>1. Firebase generates a number from 1 to 100 once the host starts.</p>
-                              <p>2. Turn order follows the lobby list and loops until everyone is out of attempts.</p>
-                              <p>3. Guess feedback appears in real time for every player in the room.</p>
-                            </div>
-                          </div>
-                        </section>
+                          {winnerPopup ? (
+                            <motion.div
+                              initial={{ opacity: 0, y: 12, scale: 0.98 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={{ opacity: 0, y: -10 }}
+                              className="fixed inset-x-0 bottom-8 z-20 mx-auto flex max-w-xl items-center gap-3 rounded-2xl border border-emerald-300/40 bg-emerald-500/15 px-5 py-4 shadow-2xl backdrop-blur"
+                            >
+                              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-400/30 text-2xl">🎉</div>
+                              <div>
+                                <p className="text-sm uppercase tracking-[0.3em] text-emerald-200/90">Winner</p>
+                                <p className="text-base font-semibold text-white">{winnerPopup} cracked the code!</p>
+                              </div>
+                            </motion.div>
+                          ) : null}
+                        </>
                       ) : null}
 
                       {room.status === "playing" ? (
@@ -737,7 +954,7 @@ export function App() {
                                 Every guess is synchronized instantly, so everyone sees the same hint history and turn order.
                               </p>
                               <div className="mt-6 grid gap-4 sm:grid-cols-2">
-                                <StatItem label="Remaining attempts" value={`${currentPlayer ? MAX_ATTEMPTS - currentPlayer.attemptsUsed : 0}`} />
+                                <StatItem label="Remaining attempts" value={`${currentPlayer ? maxAttempts - currentPlayer.attemptsUsed : 0}`} />
                                 <StatItem label="Latest hint" value={myLatestGuess?.result ?? "No guesses yet"} />
                               </div>
                             </div>
@@ -750,7 +967,7 @@ export function App() {
                               className="space-y-4"
                             >
                               <label className="block text-sm font-medium text-slate-300" htmlFor="guess-input">
-                                Enter a number between 1 and 100
+                                Enter a number between 1 and {secretRangeUpper}
                               </label>
                               <div className="flex flex-col gap-3 sm:flex-row">
                                 <input
@@ -764,7 +981,7 @@ export function App() {
                                 />
                                 <button
                                   type="submit"
-                                  disabled={!isMyTurn || busyAction === "guess" || !currentPlayer || currentPlayer.attemptsUsed >= MAX_ATTEMPTS}
+                                  disabled={!isMyTurn || busyAction === "guess" || !currentPlayer || currentPlayer.attemptsUsed >= maxAttempts}
                                   className="h-14 rounded-2xl bg-cyan-300 px-6 text-sm font-semibold text-slate-950 transition hover:bg-cyan-200 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
                                 >
                                   {busyAction === "guess" ? "Sending..." : isMyTurn ? "Lock guess" : "Waiting turn"}
@@ -832,6 +1049,7 @@ export function App() {
                           hostId={room.hostId}
                           currentTurnPlayerId={room.currentTurnPlayerId}
                           currentUserId={userId}
+                          maxAttempts={maxAttempts}
                         />
                       </div>
 
@@ -864,7 +1082,7 @@ function HomeScreen({
   displayName: string;
   roomCodeInput: string;
   errorMessage: string;
-  busyAction: "create" | "join" | "start" | "guess" | "leave" | null;
+  busyAction: "create" | "join" | "start" | "guess" | "leave" | "settings" | null;
   onDisplayNameChange: (value: string) => void;
   onRoomCodeInputChange: (value: string) => void;
   onCreateRoom: () => void;
@@ -1039,11 +1257,13 @@ function PlayerRoster({
   hostId,
   currentTurnPlayerId,
   currentUserId,
+  maxAttempts,
 }: {
   players: PlayerView[];
   hostId: string;
   currentTurnPlayerId: string | null;
   currentUserId: string | null;
+  maxAttempts: number;
 }) {
   if (players.length === 0) {
     return <p className="mt-4 text-sm text-slate-400">Players will appear here once the room syncs.</p>;
@@ -1079,14 +1299,14 @@ function PlayerRoster({
 
               <div className="text-right">
                 <p className="text-sm font-medium text-white">{player.remainingAttempts} left</p>
-                <p className="text-xs text-slate-500">Attempt {player.attemptsUsed}/{MAX_ATTEMPTS}</p>
+                <p className="text-xs text-slate-500">Attempt {player.attemptsUsed}/{maxAttempts}</p>
               </div>
             </div>
 
             <div className="mt-4 h-2 rounded-full bg-white/8">
               <div
                 className={cn("h-2 rounded-full transition-all", isCurrentTurn ? "bg-cyan-300" : "bg-white/50")}
-                style={{ width: `${((MAX_ATTEMPTS - player.remainingAttempts) / MAX_ATTEMPTS) * 100}%` }}
+                style={{ width: `${((maxAttempts - player.remainingAttempts) / maxAttempts) * 100}%` }}
               />
             </div>
           </motion.div>
@@ -1163,7 +1383,12 @@ function normalizePlayerOrder(value: RoomRecord["playerOrder"] | undefined) {
   return Object.values(value).filter((entry): entry is string => typeof entry === "string");
 }
 
-function getNextEligiblePlayer(order: string[], players: Record<string, RoomPlayer>, currentId?: string | null) {
+function getNextEligiblePlayer(
+  order: string[],
+  players: Record<string, RoomPlayer>,
+  currentId?: string | null,
+  attemptsLimit = DEFAULT_MAX_ATTEMPTS,
+) {
   if (order.length === 0) {
     return null;
   }
@@ -1174,7 +1399,7 @@ function getNextEligiblePlayer(order: string[], players: Record<string, RoomPlay
     const candidateId = order[(startIndex + offset + order.length) % order.length];
     const candidate = players[candidateId];
 
-    if (candidate && candidate.attemptsUsed < MAX_ATTEMPTS) {
+    if (candidate && candidate.attemptsUsed < attemptsLimit) {
       return candidateId;
     }
   }
@@ -1188,8 +1413,9 @@ function generateRoomCode() {
   return Array.from({ length: 6 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
 }
 
-function randomSecretNumber() {
-  return Math.floor(Math.random() * 100) + 1;
+function randomSecretNumber(max = DEFAULT_MAX_SECRET_VALUE) {
+  const safeMax = clampNumber(max, 1, MAX_SECRET_VALUE);
+  return Math.floor(Math.random() * safeMax) + 1;
 }
 
 function sanitizeName(value: string) {
@@ -1210,4 +1436,9 @@ function resultClassName(result: GuessResult) {
   }
 
   return result === "Too low" ? "text-sky-300" : "text-rose-300";
+}
+
+function clampNumber(value: number, min: number, max: number) {
+  if (Number.isNaN(value)) return min;
+  return Math.min(max, Math.max(min, value));
 }
